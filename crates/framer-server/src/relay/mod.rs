@@ -557,36 +557,56 @@ fn client_tool_block(call: &extract::Call, tool_defs: &[Value]) -> Result<Value,
 
 /// One buffered request on the canvas lane.
 async fn post_canvas(s: &AppState, payload: &Value) -> Result<(u16, Option<String>, String), String> {
-    // The residency lease is held for the whole call; dropping it frees the slot.
-    let (account, _residency, session, scope) = crate::select_funded_account(s, None)
-        .await
-        .map_err(|error| format!("{error:?}"))?;
-    let bearer = s.client.custom_bearer(&session, &account.id).await?;
-    s.browser.seed_session(&account.id, &session.cookie_header).await?;
-    let chat_session = format!("relay-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let envelope = framer_api::proxy::envelope_raw3(
-        &scope.project,
-        plan::ENVELOPE_CATEGORY,
-        plan::ENVELOPE_FEATURE,
-        plan::ENVELOPE_STEP,
-        plan::EXECUTOR,
-        payload,
-        &chat_session,
-        0,
-    );
-    let (status, usage_header, text) = s
-        .browser
-        .ai_post(&account.id, plan::UPSTREAM_PATH, &bearer, &envelope)
-        .await?;
-    if usage_header.is_some() {
-        // The canvas lane is not supposed to meter. If it ever does, this is the signal.
-        framer_core::observability::Event::new("relay.lane_billed")
-            .account(&account.id)
-            .outcome("billed")
-            .emit();
-        eprintln!("[relay] WARNING: canvas reply carried a usage header ({usage_header:?}); the lane is metering");
+    // Framer intermittently rejects a specific account on the unmetered canvas
+    // lane with an upstream 402. Fail over to a different funded account up to
+    // MAX attempts so one rejected account never surfaces a 402 to the client.
+    const MAX_ATTEMPTS: usize = 6;
+    let mut excluded: Vec<String> = Vec::new();
+    let mut last = (0u16, None, String::new());
+    for attempt in 0..MAX_ATTEMPTS {
+        let (account, _residency, session, scope) = if excluded.is_empty() {
+            crate::select_funded_account(s, None).await.map_err(|e| format!("{e:?}"))?
+        } else {
+            crate::select_funded_account_excluding(s, &excluded).await.map_err(|e| format!("{e:?}"))?
+        };
+        let bearer = s.client.custom_bearer(&session, &account.id).await?;
+        s.browser.seed_session(&account.id, &session.cookie_header).await?;
+        let chat_session = format!("relay-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let envelope = framer_api::proxy::envelope_raw3(
+            &scope.project,
+            plan::ENVELOPE_CATEGORY,
+            plan::ENVELOPE_FEATURE,
+            plan::ENVELOPE_STEP,
+            plan::EXECUTOR,
+            payload,
+            &chat_session,
+            0,
+        );
+        let (status, usage_header, text) = s
+            .browser
+            .ai_post(&account.id, plan::UPSTREAM_PATH, &bearer, &envelope)
+            .await?;
+        if status == 402 {
+            eprintln!(
+                "[relay] account {} canvas 402 (ref?), failing over to another (attempt {})",
+                &account.id.0.to_string()[..8.min(account.id.0.to_string().len())],
+                attempt
+            );
+            excluded.push(account.id.0.to_string());
+            last = (status, usage_header, text);
+            continue;
+        }
+        if usage_header.is_some() {
+            // The canvas lane is not supposed to meter. If it ever does, this is the signal.
+            framer_core::observability::Event::new("relay.lane_billed")
+                .account(&account.id)
+                .outcome("billed")
+                .emit();
+            eprintln!("[relay] WARNING: canvas reply carried a usage header ({usage_header:?}); the lane is metering");
+        }
+        return Ok((status, usage_header, text));
     }
-    Ok((status, usage_header, text))
+    Ok(last)
 }
 
 // ---------------------------------------------------------------------------

@@ -692,6 +692,24 @@ pub(crate) async fn select_funded_account(
     s: &AppState,
     account_hdr: Option<String>,
 ) -> Result<(ManagedAccount, RequestResidency, framer_core::port::Session, framer_core::account::WorkspaceScope), ApiError> {
+    select_funded_account_filtered(s, account_hdr, &[]).await
+}
+
+/// Like select_funded_account but skips `excluded` accounts (e.g. ones whose
+/// canvas request was just rejected). Used by the canvas relay to fail over to a
+/// different funded account on an upstream canvas 402.
+pub(crate) async fn select_funded_account_excluding(
+    s: &AppState,
+    excluded: &[String],
+) -> Result<(ManagedAccount, RequestResidency, framer_core::port::Session, framer_core::account::WorkspaceScope), ApiError> {
+    select_funded_account_filtered(s, None, excluded).await
+}
+
+async fn select_funded_account_filtered(
+    s: &AppState,
+    account_hdr: Option<String>,
+    excluded: &[String],
+) -> Result<(ManagedAccount, RequestResidency, framer_core::port::Session, framer_core::account::WorkspaceScope), ApiError> {
     // Try the WHOLE pool: dead accounts are dead-marked during the walk and
     // skipped fast on the next request; the first request after a restart may
     // still pay one live ledger read per account, then every later request is
@@ -699,7 +717,7 @@ pub(crate) async fn select_funded_account(
     // from the FIRST pool read (which also serves the first selection), so a
     // rejected request still costs exactly one read (admission tests count).
     let mut pool_len = usize::MAX;
-    let mut tried: Vec<String> = Vec::new();
+    let mut tried: Vec<String> = excluded.iter().cloned().collect();
     // Resident-slot churn is transient: allow a bounded wait for a free slot.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while tried.len() < pool_len {
