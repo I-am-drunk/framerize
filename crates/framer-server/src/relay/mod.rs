@@ -414,6 +414,16 @@ async fn run_turn(s: &AppState, dialect: ClientDialect, body: &Value) -> Result<
             x.get("name").and_then(Value::as_str).map(|n| format!(":{n}")).unwrap_or_default()))
         .collect()).unwrap_or_default();
     eprintln!("{turn_tag} raw_tools=[{}]", raw_tool_types.join(","));
+    eprintln!(
+        "[relay]    model={} client_model={} speed={:?} service_tier={:?} reasoning={} max_tokens={:?} stream={}",
+        worker,
+        request.client_model,
+        body.get("speed").and_then(Value::as_str),
+        body.get("service_tier").and_then(Value::as_str),
+        body.get("reasoning").and_then(Value::as_str).unwrap_or(""),
+        request.max_tokens,
+        body.get("stream").map(|v| v.as_bool().unwrap_or(false)).unwrap_or(false),
+    );
 
     if pending.is_empty() {
         let subagent = plan::subagent_tool(&worker, worker_tokens, &plan::worker_instructions(&transcript));
