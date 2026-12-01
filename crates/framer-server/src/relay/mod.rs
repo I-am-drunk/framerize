@@ -267,6 +267,14 @@ fn remember(session: WorkerSession, ids: &[String]) {
 }
 
 impl SuspendedRound {
+    async fn session_snapshot(&self) -> Option<WorkerSession> {
+        let state = self.state.lock().await;
+        match &*state {
+            ResumeState::Pending(session) => Some(session.clone()),
+            ResumeState::Completed { .. } => None,
+        }
+    }
+
     async fn resume(
         &self,
         pending: &[ToolResult],
@@ -418,11 +426,31 @@ async fn run_turn(s: &AppState, dialect: ClientDialect, body: &Value) -> Result<
         return execute_turn(s, request, &worker, &turn_tag, payload, None).await;
     };
     let extra_text = plan::text_alongside_results(&request);
+    // Settle every outstanding worker call the client has a result for anywhere in
+    // the transcript (multi-call resumes), or the worker fails with "Missing
+    // function outputs for subagent calls".
+    let resume_pending = match round.session_snapshot().await {
+        Some(ses) => {
+            let call_ids: Vec<String> = ses
+                .items
+                .iter()
+                .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call"))
+                .filter_map(|i| i.get("call_id").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            let p = plan::pending_tool_results_all(&request, &call_ids, &ses.answered);
+            if p.is_empty() {
+                pending.clone()
+            } else {
+                p
+            }
+        }
+        None => pending.clone(),
+    };
     let s = s.clone();
     // Keep the resume alive if the HTTP client disconnects. Its retry can then
     // reuse the response instead of sending the same work upstream again.
     tokio::spawn(async move {
-        round.resume(&pending, &extra_text, async |session, replay| {
+        round.resume(&resume_pending, &extra_text, async |session, replay| {
             let payload = plan::resume_payload(&plan::fn_tools(&session.tool_defs), &session.subagent, &transcript, &replay);
             execute_turn(&s, request, &worker, &turn_tag, payload, Some(session)).await
         }).await

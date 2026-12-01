@@ -105,8 +105,17 @@ pub fn read(body: &str, wanted: &str) -> Result<Reply, ExtractError> {
         return Ok(Reply::Suspend { worker_item, calls });
     }
     let Some(worker) = workers.iter().rev().find(|w| w.get("status").and_then(Value::as_str) == Some("completed")) else {
-        if let Some(failed) = workers.iter().find(|w| w.get("status").and_then(Value::as_str) == Some("error")) {
-            return Err(ExtractError::WorkerFailed(failed.get("error").map(Value::to_string).unwrap_or_else(|| "unknown".into())));
+        if let Some(failed) = workers.iter().find(|w| matches!(w.get("status").and_then(Value::as_str), Some("error") | Some("failed"))) {
+            let reason = failed
+                .get("error")
+                .or_else(|| failed.get("outcome"))
+                .or_else(|| failed.get("message"))
+                .map(Value::to_string)
+                .unwrap_or_else(|| failed.to_string());
+            if let Some(outcome) = failed.get("outcome").and_then(Value::as_str) {
+                return Err(ExtractError::WorkerFailed(format!("outcome: {outcome} | {reason}")));
+            }
+            return Err(ExtractError::WorkerFailed(reason));
         }
         return Err(if workers.is_empty() { ExtractError::NoWorker } else { ExtractError::Empty });
     };

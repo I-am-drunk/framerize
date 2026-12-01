@@ -495,6 +495,48 @@ pub fn pending_tool_results(request: &NormalRequest) -> Vec<(String, String, boo
     }).collect()
 }
 
+/// Tool results for ALL outstanding worker calls across the whole transcript, not
+/// just the last user message. A multi-call resume must settle every call the
+/// worker is still waiting on, or the worker fails with "Missing function outputs
+/// for subagent calls: <id>".
+pub fn pending_tool_results_all(
+    request: &NormalRequest,
+    worker_call_ids: &[String],
+    answered: &[String],
+) -> Vec<(String, String, bool)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for m in &request.messages {
+        if m.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(blocks) = m.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for b in blocks {
+            if b.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let Some(id) = b.get("tool_use_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let id = id.to_string();
+            if !worker_call_ids.contains(&id) || answered.contains(&id) {
+                continue;
+            }
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            out.push((
+                id,
+                text_of(b.get("content").unwrap_or(&Value::Null)),
+                b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+            ));
+        }
+    }
+    out
+}
+
 /// Text the user typed alongside the tool results of the last user message, if any.
 pub fn text_alongside_results(request: &NormalRequest) -> String {
     let Some(last_user) = request.messages.iter().rev().find(|m| m.get("role").and_then(Value::as_str) == Some("user")) else {
