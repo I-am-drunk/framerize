@@ -767,11 +767,14 @@ pub fn render_json_with(
             }
             for b in tool_use_blocks(r) {
                 let name = b["name"].as_str().unwrap_or_default();
-                if custom_tools.contains(name) {
+                let is_custom = b["custom"].as_bool().unwrap_or(false)
+                    || b["namespace"].is_string()
+                    || custom_tools.contains(name);
+                if is_custom {
                     output.push(json!({
                         "id": format!("fc_{}", b["id"].as_str().unwrap_or("x").trim_start_matches("toolu_")),
                         "type": "custom_tool_call",
-                        "call_id": b["id"], "name": b["name"],
+                        "call_id": b["id"], "name": b["name"], "namespace": b["namespace"],
                         "input": unwrap_custom_input(&b["input"]),
                     }));
                 } else {
@@ -960,6 +963,11 @@ fn responses_sse(r: &AssembledResponse, client_model: &str) -> Vec<String> {
             Some("function_call") => {
                 frames.push(base("response.function_call_arguments.delta", json!({"output_index": idx, "delta": item["arguments"]})));
                 frames.push(base("response.function_call_arguments.done", json!({"output_index": idx, "arguments": item["arguments"], "name": item["name"], "call_id": item["call_id"]})));
+            }
+            Some("custom_tool_call") => {
+                let input = item["input"].as_str().unwrap_or_default().to_string();
+                frames.push(base("response.custom_tool_call_input.delta", json!({"output_index": idx, "delta": input})));
+                frames.push(base("response.custom_tool_call_input.done", json!({"output_index": idx, "input": input, "name": item["name"], "call_id": item["call_id"]})));
             }
             _ => {}
         }
@@ -1553,7 +1561,10 @@ impl SseComposer {
                         self.item_idx += 1;
                     }
                     let tool_name = b["name"].as_str().unwrap_or_default();
-                    if self.custom_tools.contains(tool_name) {
+                    let is_custom = b["custom"].as_bool().unwrap_or(false)
+                        || b["namespace"].is_string()
+                        || self.custom_tools.contains(tool_name);
+                    if is_custom {
                         let free_input = unwrap_custom_input(&b["input"]);
                         f.push(sse("response.output_item.added", json!({
                             "type": "response.output_item.added", "output_index": self.item_idx,
