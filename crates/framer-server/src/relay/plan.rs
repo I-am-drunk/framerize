@@ -333,11 +333,27 @@ pub fn tool_defs(tools: Option<&Value>, chat_style: bool) -> Vec<Value> {
 
 /// Forward the client's declarations as functions while retaining the Responses
 /// names and call types needed to dispatch the worker's calls back to the client.
+/// True for Codex MCP / computer-use / browser namespaces the relay worker must
+/// not advertise: those tools are Codex-local, and their freeform custom payloads
+/// are rejected client-side ("incompatible"), which then makes the client report
+/// their outputs as missing and cascades into worker resume failures.
+fn is_mcp_namespace(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("mcp") || matches!(n.as_str(), "cua" | "computer" | "computer_use" | "repl" | "browser")
+}
+
 fn responses_tool_defs(declarations: &[Value]) -> Vec<Value> {
     let mut tools = Vec::new();
     let mut members = Vec::new();
     for declaration in declarations {
         if declaration["type"] == "namespace" {
+            // Codex MCP namespaces (mcp__cua_*, computer-use, browser) are Codex-local
+            // tools the relay worker can't drive through the freeform-custom model;
+            // keeping them made Codex reject their payloads ("incompatible") and then
+            // report their outputs as missing. Drop them so the worker never calls them.
+            if declaration["name"].as_str().map(is_mcp_namespace).unwrap_or(false) {
+                continue;
+            }
             if let (Some(namespace), Some(children)) = (declaration["name"].as_str(), declaration["tools"].as_array()) {
                 members.extend(children.iter().filter_map(|child| {
                     Some((namespace, child["name"].as_str()?, child))
@@ -350,6 +366,9 @@ fn responses_tool_defs(declarations: &[Value]) -> Vec<Value> {
         }
     }
     for (namespace, name, child) in members {
+        if is_mcp_namespace(namespace) || name.contains("mcp__") {
+            continue;
+        }
         if tools.iter().any(|tool| tool["namespace"] == namespace && tool["client_name"] == name) {
             continue;
         }
