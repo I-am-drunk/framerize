@@ -700,13 +700,25 @@ pub(crate) async fn select_funded_account(
     // rejected request still costs exactly one read (admission tests count).
     let mut pool_len = usize::MAX;
     let mut tried: Vec<String> = Vec::new();
+    // Resident-slot churn is transient: allow a bounded wait for a free slot.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while tried.len() < pool_len {
         let pool = s.state.list().await.map_err(ApiError::Internal)?;
         pool_len = pool.len().max(1);
-        let account = if tried.is_empty() {
-            s.serving_accounts.select(pool, account_hdr.as_deref())?
+        let account = match if tried.is_empty() {
+            s.serving_accounts.select(pool, account_hdr.as_deref())
         } else {
-            s.serving_accounts.select_fresh(pool, &tried)?
+            s.serving_accounts.select_fresh(pool, &tried)
+        } {
+            Ok(a) => a,
+            // Capacity is momentarily exhausted (every slot busy/transitioning):
+            // wait a beat and re-select instead of surfacing an instant 503. The
+            // deadline above bounds how long we wait.
+            Err(ApiError::PoolBusy(_)) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         let residency = RequestResidency::new(lease_account(s, account.id).await?);
         // A cooling account must not 503 the request: fail over to a fresh
