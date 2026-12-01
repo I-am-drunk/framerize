@@ -295,12 +295,17 @@ impl SuspendedRound {
         let mut state = self.state.lock().await;
         let mut session = match &*state {
             ResumeState::Pending(session) => session.clone(),
-            ResumeState::Completed { results, extra_text: previous_text, response } => {
-                return if results == pending && previous_text == extra_text {
-                    Ok(response.clone())
-                } else {
-                    Err("the tool results for this completed resume have changed".to_string().into())
-                };
+            ResumeState::Completed { results, response, .. } => {
+                // Claude Code "Revert / resend" replays the same tool-result ids that
+                // already finished this turn. That is an idempotent replay: return
+                // the cached answer instead of a 5xx. Only a genuinely different
+                // result set cannot reuse this answer.
+                let delivered: std::collections::HashSet<_> =
+                    results.iter().map(|(id, _, _)| id.as_str()).collect();
+                if pending.iter().all(|(id, _, _)| delivered.contains(id.as_str())) {
+                    return Ok(response.clone());
+                }
+                return Err("the tool results for this completed resume have changed".to_string().into());
             }
         };
         let replay = resume_items(&mut session, pending, extra_text)?;
@@ -327,7 +332,10 @@ fn resume_items(
             return Err(format!("tool result {id} does not belong to the worker that was suspended for this turn"));
         }
         if session.answered.iter().any(|a| a == id) {
-            return Err(format!("the result for tool call {id} was already delivered"));
+            // Already delivered in an earlier replay; its output is already in
+            // session.items so the replay carries it. Revert+resend replays this id
+            // - skip it rather than fail the turn with a 5xx.
+            continue;
         }
         session.answered.push(id.clone());
         let mut output = text.clone();
@@ -751,7 +759,8 @@ mod tests {
         let mut s = session();
         assert!(resume_items(&mut s, &[("c9".into(), "x".into(), false)], "").unwrap_err().contains("does not belong"));
         resume_items(&mut s, &[("c1".into(), "a".into(), false)], "").unwrap();
-        assert!(resume_items(&mut s, &[("c1".into(), "a".into(), false)], "").unwrap_err().contains("already delivered"));
+        // Revert + resend replays the already-delivered result: now skipped idempotently.
+        assert!(resume_items(&mut s, &[("c1".into(), "a".into(), false)], "").is_ok());
         // Lost session (gateway restarted): nothing is stored under the id.
         sessions().lock().unwrap().clear();
         assert!(sessions().lock().unwrap().get("c1").is_none());
@@ -787,7 +796,14 @@ mod tests {
         let cached = round.resume(&pending, "", async |_, _| panic!("retry posted again"))
             .await.unwrap();
         assert_eq!(cached.id, response.id);
-        assert!(round.resume(&pending, "different text", async |_, _| panic!("changed retry posted again"))
+        // Revert + resend: same tool results (even if the user text changed) now
+        // reuse the cached answer idempotently instead of a 5xx.
+        let replayed = round.resume(&pending, "different text", async |_, _| panic!("changed retry posted again"))
+            .await.unwrap();
+        assert_eq!(replayed.id, response.id);
+        // A genuinely new result set cannot reuse the old answer (still refused).
+        let new_results = [("c1".into(), "a.txt".into(), false), ("c3".into(), "new".into(), false)];
+        assert!(round.resume(&new_results, "", async |_, _| panic!("new result posted again"))
             .await.unwrap_err().message.contains("have changed"));
     }
 
