@@ -82,7 +82,18 @@ async fn anthropic_messages(
     Json(body): Json<Value>,
 ) -> Response {
     if body["speed"] == "fast" {
-        return anthropic_fast(&headers, &body).await;
+        let has_key = headers
+            .get("x-api-key")
+            .is_some_and(|v| v.to_str().is_ok_and(|k| k.starts_with("sk-ant-api")));
+        if has_key {
+            return anthropic_fast(&headers, &body).await;
+        }
+        // No caller-side Anthropic key: T3 Code/Claude Code enable Fast mode by
+        // default, but we can't bill it. Serve at standard speed instead of
+        // rejecting every request: drop the unsupported speed hint and proceed.
+        let mut relaxed = body.clone();
+        if let Some(obj) = relaxed.as_object_mut() { obj.remove("speed"); }
+        return serve(ClientDialect::AnthropicMessages, s, relaxed).await;
     }
     serve(ClientDialect::AnthropicMessages, s, body).await
 }
@@ -376,11 +387,8 @@ fn has_complete_tool_history(request: &NormalRequest, pending: &[ToolResult]) ->
 }
 
 async fn run_turn(s: &AppState, dialect: ClientDialect, body: &Value) -> Result<AssembledResponse, RelayError> {
-    if requests_fast_mode(body) {
-        return Err(RelayError::bad_request(
-            "Fast mode is not supported on the Framerize canvas relay. Turn off fast mode and retry.".into(),
-        ));
-    }
+    // A fast tier (speed:fast / service_tier) is served at standard speed on the
+    // canvas lane; it is never a reason to reject the session outright.
     let request: NormalRequest = plan::normalize(dialect, body)?;
     let worker = plan::worker_model(&request.client_model);
     let worker_tokens = plan::worker_tokens(request.max_tokens);
