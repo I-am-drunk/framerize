@@ -26,6 +26,9 @@ mod accounts;
 mod classify;
 mod handlers;
 mod ledger_guard;
+/// The canvas relay: the gateway's serving route (see relay/mod.rs).
+mod relay;
+mod team_sync;
 
 // Re-exported for endpoint tests (was defined here pre-split).
 #[cfg(test)]
@@ -199,12 +202,26 @@ pub fn router(state: AppState, web_dir: &str) -> Router {
     // ONLY when FRAMERIZE_GOOSE_ROUTE=1 at boot; otherwise absent (404).
     let goose = if goose::enabled() { Some(goose::goose_routes(state.clone())) } else { None };
 
+    let system = team_sync::system_routes(state.clone());
+    let relay_on = std::env::var("FRAMERIZE_RELAY").map(|value| value != "0").unwrap_or(true);
     let mut root = Router::new()
         .nest("/api", api)
-        .nest("/anthropic", anthropic)
-        .nest("/openai", openai)
-        .nest("/paid", paid)
-        .nest("/api/custom", custom);
+        .nest("/api/custom", custom)
+        .nest("/api/system", system);
+    if relay_on {
+        root = root
+            .nest("/anthropic", relay::routes(state.clone()))
+            .nest("/openai", relay::routes(state.clone()))
+            .nest("/antigravity", relay::routes(state.clone()))
+            .nest("/legacy/anthropic", anthropic)
+            .nest("/legacy/openai", openai)
+            .nest("/legacy/paid", paid);
+    } else {
+        root = root
+            .nest("/anthropic", anthropic)
+            .nest("/openai", openai)
+            .nest("/paid", paid);
+    }
     if let Some(goose) = goose {
         root = root.nest("/goose/v1", goose);
     }

@@ -165,6 +165,16 @@ impl FramerClient for HttpFramerClient {
     async fn usage(&self, session: &Session, team: &TeamId) -> Result<CreditSnapshot, String> {
         credits::usage(&self.transport, session, team).await
     }
+    async fn web_post_json(
+        &self,
+        session: &Session,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.transport
+            .post_json(path, crate::transport::Auth::Cookie(session), body)
+            .await
+    }
 
     async fn custom_bearer(&self, session: &Session, account: &AccountId) -> Result<String, String> {
         self.custom_bearer(session, account).await

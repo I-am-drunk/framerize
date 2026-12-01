@@ -596,6 +596,7 @@ dependencies = [
  "framer-custom",
  "framer-host",
  "futures",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

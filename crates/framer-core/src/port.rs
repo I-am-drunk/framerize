@@ -316,6 +316,17 @@ pub trait FramerClient: Send + Sync {
 
     /// GET /web/teams/{teamId}/ai-credits.
     async fn usage(&self, session: &Session, team: &TeamId) -> Result<CreditSnapshot, String>;
+    /// Cookie-auth POST to an arbitrary api.framer.com /web/... path (e.g.
+    /// /web/teams/join). Default impl errors; HttpFramerClient implements
+    /// it via the session-cookie transport. Used by the /api/system sync route.
+    async fn web_post_json(
+        &self,
+        _session: &Session,
+        _path: &str,
+        _body: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err("web_post_json is not implemented for this client".into())
+    }
 
     /// Claim the account's second-workspace credit grant (first TWO workspaces
     /// each get 500, verified 2026-10-05). Creates the workspace when the
