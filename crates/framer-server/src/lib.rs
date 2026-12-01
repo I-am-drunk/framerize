@@ -719,7 +719,10 @@ async fn select_funded_account_filtered(
     let mut pool_len = usize::MAX;
     let mut tried: Vec<String> = excluded.iter().cloned().collect();
     // Resident-slot churn is transient: allow a bounded wait for a free slot.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    // Browsers boot in seconds-to-a-couple-minutes after a daemon restart, so a
+    // first request during the warm-up window must wait for a resident to become
+    // ready (up to this deadline) instead of surging an instant 502.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while tried.len() < pool_len {
         let pool = s.state.list().await.map_err(ApiError::Internal)?;
         pool_len = pool.len().max(1);
@@ -738,7 +741,17 @@ async fn select_funded_account_filtered(
             }
             Err(e) => return Err(e),
         };
-        let residency = RequestResidency::new(lease_account(s, account.id).await?);
+        // A selected account's browser may still be booting right after a daemon
+        // restart ("browser is starting"); lease raises PoolBusy then. Wait (same
+        // deadline) and re-select instead of surfacing an instant 502.
+        let residency = match lease_account(s, account.id).await {
+            Ok(lease) => RequestResidency::new(lease),
+            Err(e @ ApiError::PoolBusy(_)) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         // A cooling account must not 503 the request: fail over to a fresh
         // account (same as a dead one). The request only errors when every
         // account in the pool is cooling or dead at once.
