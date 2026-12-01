@@ -333,13 +333,22 @@ pub fn tool_defs(tools: Option<&Value>, chat_style: bool) -> Vec<Value> {
 
 /// Forward the client's declarations as functions while retaining the Responses
 /// names and call types needed to dispatch the worker's calls back to the client.
-/// True for Codex MCP / computer-use / browser namespaces the relay worker must
-/// not advertise: those tools are Codex-local, and their freeform custom payloads
-/// are rejected client-side ("incompatible"), which then makes the client report
-/// their outputs as missing and cascades into worker resume failures.
+/// True for Codex-internal tool namespaces/names the relay worker must not
+/// advertise (MCP/computer-use, collaboration/subagent, lifecycle, defer, ...).
+/// Those tools are Codex-local: the relay turns them into freeform custom_tool_call
+/// items the client rejects ("incompatible payload"), then reports the outputs as
+/// missing, which cascades into worker resume failures. Keeping only the client's
+/// genuinely-executable tools (exec, bash, file ops, glob, grep, search, ...) makes
+/// T3 Code run with zero noise.
 fn is_mcp_namespace(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.starts_with("mcp") || matches!(n.as_str(), "cua" | "computer" | "computer_use" | "repl" | "browser")
+    const INTERNAL: &[&str] = &[
+        "mcp", "collaboration", "collab", "subagent", "agent", "lifecycle", "defer",
+        "deferred", "computer", "computer_use", "cua", "repl", "browser", "task", "sandbox",
+        "executor", "clock", "sleep", "sequence", "subtask", "tracking", "wait",
+        "permission", "approval", "notify", "feedback", "presence", "concurrency",
+    ];
+    INTERNAL.iter().any(|k| n.contains(k))
 }
 
 fn responses_tool_defs(declarations: &[Value]) -> Vec<Value> {
@@ -360,6 +369,9 @@ fn responses_tool_defs(declarations: &[Value]) -> Vec<Value> {
                 }));
             }
         } else if let Some(tool) = responses_tool_def(declaration) {
+            if tool["name"].as_str().map(is_mcp_namespace).unwrap_or(false) {
+                continue;
+            }
             if !tools.iter().any(|existing: &Value| existing["name"] == tool["name"]) {
                 tools.push(tool);
             }
