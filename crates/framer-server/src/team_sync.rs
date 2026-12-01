@@ -1,7 +1,7 @@
 //! SYSTEM ROUTE: designate paid account(s); Framerize auto-finds the paid
-//! workspace, joins every other sessionful account in the DB to it, refreshes
-//! + persists each scope, and serves from the funded members — spreading
-//! Castle/device risk instead of concentrating on one login.
+//! workspace, joins every other sessionful account in the DB to it, and serves
+//! from the funded members — spreading Castle/device risk instead of
+//! concentrating on one login.
 //!
 //! Mounted once as `/api/system`; delete this file AND its one `.nest("/api/system", ...)`
 //! line in `lib.rs::router` to remove the whole feature if Framer changes.
@@ -9,10 +9,10 @@
 //! Mechanics (verified, reference/analysis/verified-captures-2026-10-01.md):
 //!   POST /web/teams/{teamId}/join-link {"joinLinkEnabled":true}  (cookie) -> {joinLink:{id}}
 //!   POST /web/teams/join   {"joinLinkId": id}                     (cookie) -> 200 (grants editor)
-//! Both are cookie-authenticated /web API calls done via `FramerClient::web_post_json`
-//! using the account's stored session + the transport's X-Requested-By header —
-//! NO browser spawn (no memory pressure, one HTTP round trip per account).
+//! Both are cookie-authenticated /web API calls via `FramerClient::web_post_json`
+//! using the account's stored session — no browser, one HTTP round trip per account.
 
+use std::collections::HashMap;
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -22,7 +22,8 @@ use serde_json::{json, Value};
 use super::accounts::populate_extra_scopes;
 use super::pool_control;
 use super::AppState;
-use framer_core::account::ManagedAccount;
+use framer_core::account::{ManagedAccount, WorkspaceScope};
+use framer_core::ids::{ProjectId, TeamId};
 use framer_core::port::Session;
 
 pub fn system_routes(state: AppState) -> Router {
@@ -33,11 +34,7 @@ pub fn system_routes(state: AppState) -> Router {
 }
 
 /// Mint (or reuse) the team's join link on an existing member. One POST.
-async fn mint_join_link(
-    s: &AppState,
-    session: &Session,
-    team: &str,
-) -> Result<String, String> {
+async fn mint_join_link(s: &AppState, session: &Session, team: &str) -> Result<String, String> {
     let path = format!("/web/teams/{team}/join-link");
     let v = s
         .client
@@ -52,7 +49,6 @@ async fn mint_join_link(
     Err(format!("join-link {team}: no id parsed from {v}"))
 }
 
-/// True if the account already belongs to `team` (current scope or an extra scope).
 fn belongs_to(acc: &ManagedAccount, team: &str) -> bool {
     if let Some(t) = acc.current_team.as_ref() {
         if t.0 == team {
@@ -60,6 +56,27 @@ fn belongs_to(acc: &ManagedAccount, team: &str) -> bool {
         }
     }
     acc.extra_workspaces.iter().any(|ws| ws.team.0 == team)
+}
+
+/// After confirming paid-team membership, ensure the account carries the paid
+/// team's scope (the selector then sees it as funded), independent of scan
+/// timing; pick up any other credited workspaces and persist.
+async fn ensure_paid_scope(
+    s: &AppState,
+    account: &mut ManagedAccount,
+    session: &Session,
+    paid_team: &str,
+    paid_project: &str,
+) {
+    populate_extra_scopes(s, session, account).await;
+    if !belongs_to(account, paid_team) && !paid_project.is_empty() {
+        account
+            .extra_workspaces
+            .push(WorkspaceScope { team: TeamId(paid_team.to_string()), project: ProjectId(paid_project.to_string()) });
+    }
+    if let Err(e) = s.state.upsert(account).await {
+        eprintln!("[team] scope persist failed: {e}");
+    }
 }
 
 async fn workspace_handler(State(s): State<AppState>, Json(body): Json<Value>) -> Response {
@@ -75,8 +92,10 @@ async fn workspace_handler(State(s): State<AppState>, Json(body): Json<Value>) -
         Err(e) => return bad(format!("pool list: {e:?}")),
     };
 
-    // Resolve the designated paid accounts and their teams.
+    // Resolve the designated paid account(s): their teams become the join target,
+    // and the first one with a current project supplies the paid scope.
     let mut paid_teams: Vec<String> = Vec::new();
+    let mut paid_project = String::new();
     for pid in &paid_ids {
         if let Some(acc) = pool.iter().find(|a| a.id.0.to_string() == *pid) {
             if let Some(t) = acc.current_team.as_ref() {
@@ -84,27 +103,34 @@ async fn workspace_handler(State(s): State<AppState>, Json(body): Json<Value>) -
                     paid_teams.push(t.0.clone());
                 }
             }
+            if paid_project.is_empty() {
+                if let Some(cp) = acc.current_project.as_ref() {
+                    paid_project = cp.0.to_string();
+                }
+            }
         }
     }
-    if paid_teams.is_empty() {
+    let paid_team = paid_teams.first().cloned().unwrap_or_default();
+    if paid_team.is_empty() {
         return bad("no paid team resolved from body.paid accounts");
     }
 
-    // Mint one join link per paid team, via the first paid account with a session.
-    let mut join_link_by_team: std::collections::HashMap<String, String> = Default::default();
-    for team in &paid_teams {
-        for pid in &paid_ids {
-            let Some(paid) = pool.iter().find(|a| a.id.0.to_string() == *pid) else {
-                continue;
-            };
-            let Ok(Some(sess)) = s.sessions.load(&paid.framer_user_id).await else {
-                continue;
-            };
-            if let Ok(id) = mint_join_link(&s, &sess, team).await {
-                join_link_by_team.insert(team.clone(), id);
-                break;
-            }
+    // Mint one join link for the paid team via the first paid account with a session.
+    let mut join_link = String::new();
+    'outer: for pid in &paid_ids {
+        let Some(paid) = pool.iter().find(|a| a.id.0.to_string() == *pid) else {
+            continue;
+        };
+        let Ok(Some(sess)) = s.sessions.load(&paid.framer_user_id).await else {
+            continue;
+        };
+        if let Ok(id) = mint_join_link(&s, &sess, &paid_team).await {
+            join_link = id;
+            break 'outer;
         }
+    }
+    if join_link.is_empty() {
+        return bad(format!("could not mint a join link for team {paid_team}"));
     }
 
     let mut joined: Vec<String> = Vec::new();
@@ -127,52 +153,38 @@ async fn workspace_handler(State(s): State<AppState>, Json(body): Json<Value>) -
                 continue;
             }
         };
-        // Already a member of a paid team? Just refresh + persist its scope.
-        if paid_teams.iter().any(|t| belongs_to(acc, t)) {
-            let mut owned = acc.clone();
-            refresh(&s, &mut owned, &session).await;
+        let mut owned = acc.clone();
+        if belongs_to(&owned, &paid_team) {
+            ensure_paid_scope(&s, &mut owned, &session, &paid_team, &paid_project).await;
             already.push(owned.id.0.to_string());
             continue;
         }
-        // Join a paid team via its join link.
-        let mut done = false;
-        let mut owned = acc.clone();
-        for team in &paid_teams {
-            let Some(link) = join_link_by_team.get(team) else {
-                continue;
-            };
-            match s
-                .client
-                .web_post_json(&session, "/web/teams/join", json!({ "joinLinkId": link }))
-                .await
-            {
-                Ok(_) => {
-                    refresh(&s, &mut owned, &session).await;
-                    done = true;
-                    break;
-                }
-                // 409 handled by the transport as "retryable 409 ..." already a member.
-                Err(e) if e.contains("409") && e.to_lowercase().contains("member") => {
-                    eprintln!("[team] {} already a member of {team} ({e})", sid(&owned.id));
-                    refresh(&s, &mut owned, &session).await;
-                    done = true;
-                    break;
-                }
-                Err(e) => {
-                    eprintln!("[team] join {} -> {team} failed: {e}", sid(&owned.id));
-                }
+        match s
+            .client
+            .web_post_json(&session, "/web/teams/join", json!({ "joinLinkId": join_link }))
+            .await
+        {
+            Ok(_) => {
+                ensure_paid_scope(&s, &mut owned, &session, &paid_team, &paid_project).await;
+                eprintln!("[team] joined {} -> {paid_team}", sid(&owned.id));
+                joined.push(owned.id.0.to_string());
             }
-        }
-        if done {
-            joined.push(owned.id.0.to_string());
-        } else {
-            failed.push(owned.id.0.to_string());
+            // 409 = already a member; refresh + serve.
+            Err(e) if e.contains("409") && e.to_lowercase().contains("member") => {
+                ensure_paid_scope(&s, &mut owned, &session, &paid_team, &paid_project).await;
+                eprintln!("[team] {} already member ({e})", sid(&owned.id));
+                joined.push(owned.id.0.to_string());
+            }
+            Err(e) => {
+                eprintln!("[team] join {} -> {paid_team} failed: {e}", sid(&owned.id));
+                failed.push(owned.id.0.to_string());
+            }
         }
     }
 
-    // Serving roster = members funded by the paid team's workspace. Exclude the
-    // designated paid accounts (there is the join-link minter; the flagged owner
-    // 5545c03a 402s on the canvas lane, so it must never serve).
+    // Serving roster = members funded by the paid team. Exclude the designated
+    // paid accounts (the flagged owner 5545c03a 402s on canvas; it is the
+    // join-link minter only).
     let mut eligible: Vec<String> = Vec::new();
     for id in already.iter().chain(joined.iter()) {
         if !eligible.contains(id) && !paid_ids.iter().any(|p| p == id) {
@@ -182,6 +194,7 @@ async fn workspace_handler(State(s): State<AppState>, Json(body): Json<Value>) -
     let mut report = json!({
         "paid": paid_ids,
         "paid_teams": paid_teams,
+        "paid_project": paid_project,
         "joined": joined,
         "already_members": already,
         "no_session": no_session,
@@ -208,7 +221,7 @@ async fn set_eligibility(s: &AppState, ids: &[String]) -> Result<Value, String> 
     }
 }
 
-/// Single-account join primitive for agents: `{"account","paid","team"}`.
+/// Single-account join primitive: `{"account","paid","team"}`.
 async fn join_handler(State(s): State<AppState>, Json(body): Json<Value>) -> Response {
     let Some(account_id) = body.get("account").and_then(Value::as_str) else {
         return bad("body.account (uuid, the account to join) required");
@@ -231,6 +244,7 @@ async fn join_handler(State(s): State<AppState>, Json(body): Json<Value>) -> Res
         Some(a) => a.clone(),
         None => return bad("unknown paid member"),
     };
+    let paid_project = paid.current_project.as_ref().map(|p| p.0.to_string()).unwrap_or_default();
     let paid_session = match s.sessions.load(&paid.framer_user_id).await {
         Ok(Some(x)) => x,
         _ => return bad("paid member has no session"),
@@ -244,30 +258,23 @@ async fn join_handler(State(s): State<AppState>, Json(body): Json<Value>) -> Res
         Ok(l) => l,
         Err(e) => return bad(e),
     };
-    match s
+    let mut owned = account.clone();
+    let ok = match s
         .client
         .web_post_json(&session, "/web/teams/join", json!({ "joinLinkId": link }))
         .await
     {
         Ok(v) => {
-            let mut owned = account.clone();
-            refresh(&s, &mut owned, &session).await;
-            (axum::http::StatusCode::OK, Json(json!({ "joined": true, "team": team, "body": v }))).into_response()
+            ensure_paid_scope(&s, &mut owned, &session, team, &paid_project).await;
+            (json!({ "joined": true, "team": team, "body": v }), axum::http::StatusCode::OK)
         }
         Err(e) if e.contains("409") && e.to_lowercase().contains("member") => {
-            let mut owned = account.clone();
-            refresh(&s, &mut owned, &session).await;
-            (axum::http::StatusCode::OK, Json(json!({ "joined": false, "already_member": true, "team": team, "error": e }))).into_response()
+            ensure_paid_scope(&s, &mut owned, &session, team, &paid_project).await;
+            (json!({ "joined": false, "already_member": true, "team": team, "error": e }), axum::http::StatusCode::OK)
         }
-        Err(e) => (axum::http::StatusCode::BAD_GATEWAY, Json(json!({ "joined": false, "error": e }))).into_response(),
-    }
-}
-
-async fn refresh(s: &AppState, account: &mut ManagedAccount, session: &Session) {
-    populate_extra_scopes(s, session, account).await;
-    if let Err(e) = s.state.upsert(account).await {
-        eprintln!("[team] scope persist failed: {e}");
-    }
+        Err(e) => (json!({ "joined": false, "error": e }), axum::http::StatusCode::BAD_GATEWAY),
+    };
+    (ok.1, Json(ok.0)).into_response()
 }
 
 fn bad(message: impl Into<String>) -> Response {
