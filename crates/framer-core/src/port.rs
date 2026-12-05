@@ -5,7 +5,6 @@
 
 use crate::account::ManagedAccount;
 use crate::ids::{AccountId, FramerUserId, ProjectId, TeamId};
-use crate::pipeline::{InferenceRequest, InferenceResult};
 use crate::workspace::CreditSnapshot;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -42,6 +41,16 @@ pub struct WorkspaceSpec {
 /// Bridge to the account's isolated browser engine. Accounts are devices: Castle
 /// binds trust to the engine fingerprint, so each account's tokens come from ITS
 /// webview only.
+/// A send whose reply text arrives piece by piece: each piece on
+/// `chunks` (closed once the reply ended), the complete result through
+/// `reply`. A bridge without the channel answers whole, with no pieces.
+pub struct ReplyStream<'a> {
+    pub chunks: tokio::sync::mpsc::UnboundedReceiver<String>,
+    pub reply: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(u16, Option<String>, String), String>> + Send + 'a>,
+    >,
+}
+
 #[async_trait]
 pub trait BrowserBridge: Send + Sync {
     /// Whether admission can inspect incarnation-bound browser lifecycle state.
@@ -136,6 +145,20 @@ pub trait BrowserBridge: Send + Sync {
         Err("bridge has no in-page AI transport".into())
     }
 
+/// `ai_post` whose reply text is handed over as it arrives.
+    async fn ai_stream<'a>(
+        &'a self,
+        account: AccountId,
+        path: String,
+        bearer: String,
+        body: serde_json::Value,
+    ) -> Result<ReplyStream<'a>, String> {
+        let (pieces, chunks) = tokio::sync::mpsc::unbounded_channel::<String>();
+        drop(pieces);
+        let reply = Box::pin(async move { self.ai_post(&account, &path, &bearer, &body).await });
+        Ok(ReplyStream { chunks, reply })
+    }
+
     /// Queue wait, in ms, for the most recent `ai_post` on this account: time
     /// spent waiting for a free browser page rather than on the upstream.
     /// Bridges without a page pool report 0.
@@ -148,6 +171,13 @@ pub trait BrowserBridge: Send + Sync {
     /// unaffected — the browser is only the Castle minting device. Pair with a
     /// new castle_device_id on the account record. This is the remediation for
     /// a device id that has accumulated Castle refusals — never fast-retry.
+    /// Debug surface: one arbitrary HTTP request (any method, path, headers,
+    /// raw body) from the account's own browser page. Only the sidecar engine
+    /// implements it; everything else gets the unsupported error.
+    async fn ai_fetch(&self, _account: &AccountId, _req: &serde_json::Value) -> Result<serde_json::Value, String> {
+        Err("ai_fetch unsupported on this engine".into())
+    }
+
     async fn rotate_identity(&self, _account: &AccountId) -> Result<(), String> {
         Ok(())
     }
@@ -203,7 +233,6 @@ pub struct ChainConfig {
     pub on_429: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
-
 impl std::fmt::Debug for ChainConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChainConfig")
@@ -253,68 +282,18 @@ pub trait FramerClient: Send + Sync {
     /// Run one agent inference turn, scoped to `project` (which determines the
     /// workspace whose credits pay for it). `Err("credits-exhausted")` on HTTP
     /// 402 — the pipeline rotates on it. `Err("risk-refused")` on 403.
-    async fn run_inference(
+    /// How many usage records Framer filed for one session of a project
+    /// (`GET /ai/v3/usage/total/`). `None` when the read itself failed.
+    async fn usage_record_count(
         &self,
-        session: &Session,
-        browser: &dyn BrowserBridge,
-        account: &AccountId,
-        project: &ProjectId,
-        req: &InferenceRequest,
-    ) -> Result<InferenceResult, String>;
+        _session: &Session,
+        _account: &AccountId,
+        _project: &ProjectId,
+        _chat_session: &str,
+    ) -> Option<u64> {
+        None
+    }
 
-    /// Compat passthrough: forward one native payload through the gateway dialect
-    /// routes. `dialect` is a path selector (see framer-api::proxy::Dialect);
-    /// keeping it a string here avoids leaking the fragile enum into core.
-    #[allow(clippy::too_many_arguments)] // boundary; all args required
-    async fn proxy(
-        &self,
-        session: &Session,
-        browser: &dyn BrowserBridge,
-        account: &AccountId,
-        project: &ProjectId,
-        dialect: &str,
-        payload: serde_json::Value,
-        chat_session: &str,
-    ) -> Result<ProxyResponse, String>;
-
-    /// Free unmetered long-form chat: chain windowed non-streaming calls on an
-    /// OpenRouter passthrough route (meter hooks SSE only — verified for BOTH
-    /// passthroughs 2026-10-01). `model` is a PREFIXED OpenRouter catalog id.
-    /// `dialect` picks the upstream wire format; `system` is only used by the
-    /// Anthropic dialect (its API keeps system outside messages).
-    /// Lossless free chain: takes the client request already converted to
-    /// Anthropic Messages shape (convert::to_anthropic_request), returns the
-    /// block-faithful assembled response.
-    #[allow(clippy::too_many_arguments)]
-    async fn freechat_long(
-        &self,
-        session: &Session,
-        browser: &dyn BrowserBridge,
-        account: &AccountId,
-        project: &ProjectId,
-        anthro_payload: serde_json::Value,
-        cfg: &ChainConfig,
-        chat_session: &str,
-        events: Option<&(dyn Fn(crate::convert::ChainEvent) + Send + Sync)>,
-    ) -> Result<crate::convert::AssembledResponse, String>;
-
-    /// The responses-native free chain (docs/native-chains.md): takes the
-    /// client request in OpenAI Responses shape, runs it on
-    /// /ai/v3/responses/ verbatim, returns the assembled native object.
-    #[allow(clippy::too_many_arguments)]
-    async fn native_long(
-        &self,
-        session: &Session,
-        browser: &dyn BrowserBridge,
-        account: &AccountId,
-        project: &ProjectId,
-        responses_payload: serde_json::Value,
-        cfg: &ChainConfig,
-        chat_session: &str,
-        events: Option<&(dyn Fn(crate::convert::ChainEvent) + Send + Sync)>,
-    ) -> Result<crate::convert::AssembledResponses, String>;
-
-    /// GET /web/teams/{teamId}/ai-credits.
     async fn usage(&self, session: &Session, team: &TeamId) -> Result<CreditSnapshot, String>;
     /// Cookie-auth POST to an arbitrary api.framer.com /web/... path (e.g.
     /// /web/teams/join). Default impl errors; HttpFramerClient implements

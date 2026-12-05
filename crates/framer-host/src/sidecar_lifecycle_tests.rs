@@ -23,7 +23,7 @@ async fn blocked_input_does_not_hold_the_process_lifecycle_lock() {
     let (cancel, _cancellations) = mpsc::channel(1);
     let bridge = SidecarBridge::new("unused-fixture-state");
     *bridge.inner.lock().await = Some(Sidecar {
-        child, stdin, pending, cancel, next_id: AtomicU64::new(0),
+        child, stdin, pending,  streams: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())), cancel, next_id: AtomicU64::new(0),
     });
 
     // The child announces readiness, then leaves its input pipe unread.

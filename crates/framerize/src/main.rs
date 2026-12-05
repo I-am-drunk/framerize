@@ -10,6 +10,8 @@ use std::sync::Arc;
 mod allocator_reclaim;
 mod allocator_reclaim_task;
 mod cli_control;
+mod harness;
+mod harness_screen;
 
 #[derive(Parser)]
 #[command(name = "framerize", about = "Multi-account Framer AI service")]
@@ -54,6 +56,28 @@ enum Cmd {
     Login {
         /// Framer account email (prompted if omitted).
         email: Option<String>,
+        /// Daemon base URL.
+        #[arg(long, env = "FRAMERIZE_URL", default_value = "http://127.0.0.1:8787")]
+        daemon: String,
+    },
+    /// Claude Code and Codex go to Framerize. Plain `claude` and plain `codex`
+    /// use the gateway. Only this program's own settings are added.
+    #[command(after_help = "Takes effect the next time each tool is started.")]
+    Setup {
+        /// Daemon base URL.
+        #[arg(long, env = "FRAMERIZE_URL", default_value = "http://127.0.0.1:8787")]
+        daemon: String,
+    },
+    /// Claude Code and Codex go back to your own subscriptions.
+    Uninstall,
+    /// The switching screen: flip each harness between Framerize and its own service.
+    Harnesses {
+        /// Daemon base URL.
+        #[arg(long, env = "FRAMERIZE_URL", default_value = "http://127.0.0.1:8787")]
+        daemon: String,
+    },
+    /// One line per harness: which service it is using right now.
+    Status {
         /// Daemon base URL.
         #[arg(long, env = "FRAMERIZE_URL", default_value = "http://127.0.0.1:8787")]
         daemon: String,
@@ -154,6 +178,14 @@ fn resolve_pool_config(default: framer_server::PoolConfig, saved: Option<&str>,
 #[cfg(test)]
 mod pool_startup_tests;
 
+/// Print one result of a harness switch.
+fn report(result: Result<String, String>) {
+    match result {
+        Ok(line) => println!("✓ {line}"),
+        Err(e) => eprintln!("✗ {e}"),
+    }
+}
+
 /// Register saved per-account proxies before any browser can start.
 async fn load_proxies(state: &AppState) -> Result<(), String> {
     let accounts = state.state.list().await?;
@@ -207,6 +239,27 @@ async fn main() {
                 eprintln!("\x1b[31m✗\x1b[0m {e}");
                 std::process::exit(1);
             }
+        }
+        Cmd::Setup { daemon } => {
+            let daemon = daemon.trim_end_matches('/').to_string();
+            let up = harness::gateway_up(&daemon).await;
+            for line in harness::set_all(harness::Mode::Framerize, &daemon) {
+                report(line);
+            }
+            println!("{}", harness::status(&daemon, Some(up)));
+        }
+        Cmd::Uninstall => {
+            let daemon = "http://127.0.0.1:8787";
+            for line in harness::set_all(harness::Mode::Subscription, daemon) {
+                report(line);
+            }
+            println!("{}", harness::status(daemon, None));
+        }
+        Cmd::Harnesses { daemon } => cli_result(harness_screen::run(daemon.trim_end_matches('/').to_string()).await),
+        Cmd::Status { daemon } => {
+            let daemon = daemon.trim_end_matches('/').to_string();
+            let up = harness::gateway_up(&daemon).await;
+            print!("{}", harness::status(&daemon, Some(up)));
         }
         Cmd::Logs { tail, event, account, stats, credits, log_dir } => {
             cli_logs(&log_dir, tail, event.as_deref(), account.as_deref(), stats, credits);

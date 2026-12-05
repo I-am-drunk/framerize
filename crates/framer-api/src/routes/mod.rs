@@ -16,7 +16,6 @@ pub mod openrouter_chat;
 pub mod openrouter_batch;
 pub mod openrouter_messages;
 pub mod openrouter_responses;
-pub mod refund;
 
 use crate::proxy::Dialect;
 
@@ -55,7 +54,6 @@ pub const ALL: &[&Route] = &[
     &openrouter_responses::ROUTE,
     &direct_responses::ROUTE,
     &direct_anthropic::ROUTE,
-    &refund::ROUTE,
     &fetch::ROUTE,
 ];
 

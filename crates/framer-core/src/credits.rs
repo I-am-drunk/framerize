@@ -8,8 +8,21 @@
 use crate::account::ManagedAccount;
 use crate::error::CoreError;
 use crate::ids::TeamId;
-use crate::pipeline::{default_workspace_spec, Deps};
-use crate::port::Session;
+/// Ports the credit helpers need. Passed as trait objects to keep wiring simple.
+pub struct Deps<'a> {
+    pub client: &'a dyn FramerClient,
+    pub browser: &'a dyn BrowserBridge,
+    pub sessions: &'a dyn SessionStore,
+    pub state: &'a dyn StateStore,
+}
+
+/// A fresh workspace name. Kept trivial on purpose.
+pub(crate) fn default_workspace_spec() -> WorkspaceSpec {
+    WorkspaceSpec {
+        name: "Framerize".to_string(),
+    }
+}
+use crate::port::{BrowserBridge, FramerClient, Session, SessionStore, StateStore, WorkspaceSpec};
 
 /// Ensure the account points at a credited workspace. Cheap path: keep the current
 /// team if its cached snapshot still shows credits.

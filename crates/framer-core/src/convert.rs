@@ -655,6 +655,16 @@ fn responses_to_anthropic(body: &Value) -> Result<Value, String> {
 // Response rendering: AssembledResponse → client dialect (JSON + SSE)
 // ---------------------------------------------------------------------------
 
+/// The first frame of a tool call. A namespaced client tool (Anthropic tool
+/// namespaces) is named back as the client declared it.
+fn tool_use_start(block: &Value) -> Value {
+    let mut start = json!({"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}});
+    if let Some(namespace) = block.get("namespace").filter(|v| v.is_string()) {
+        start["namespace"] = namespace.clone();
+    }
+    start
+}
+
 fn assembled_text(r: &AssembledResponse) -> String {
     r.content
         .iter()
@@ -861,7 +871,7 @@ fn anthropic_sse(r: &AssembledResponse, client_model: &str) -> Vec<String> {
             Some("tool_use") => {
                 frames.push(sse("content_block_start", json!({
                     "type": "content_block_start", "index": i,
-                    "content_block": {"type": "tool_use", "id": b["id"], "name": b["name"], "input": {}},
+                    "content_block": tool_use_start(b),
                 })));
                 frames.push(sse("content_block_delta", json!({
                     "type": "content_block_delta", "index": i,

@@ -33,7 +33,7 @@ async fn deadline_includes_blocked_input_and_releases_pending_reply() {
     let (cancel, mut cancellations) = mpsc::channel(1);
     let bridge = SidecarBridge::new("unused-fixture-state");
     *bridge.inner.lock().await = Some(Sidecar {
-        child, stdin: stdin.clone(), pending: pending.clone(), cancel,
+        child, stdin: stdin.clone(), pending: pending.clone(),  streams: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())), cancel,
         next_id: AtomicU64::new(0),
     });
 

@@ -63,6 +63,26 @@ impl Dialect {
 /// payloads byte-identically (project/category/name/model/step/session/
 /// step-index/turn/userPrompt + `request` = native payload verbatim).
 /// `attempt` calls this; behavior there is unchanged.
+/// Mint a chat-session / turn id in the app's style (9 chars, mixed-case alnum).
+fn mint_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static C: AtomicU64 = AtomicU64::new(0);
+    let mut n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        ^ (std::process::id() as u128) << 64
+        ^ (C.fetch_add(1, Ordering::Relaxed) as u128) << 96;
+    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = String::with_capacity(9);
+    for _ in 0..9 {
+        out.push(ALPHA[(n % 62) as usize] as char);
+        n /= 62;
+    }
+    out
+}
+
 pub fn envelope(
     project: &ProjectId,
     category: &str,
@@ -88,7 +108,7 @@ pub fn envelope(
         .or_else(|| payload["input"].as_str().map(str::to_string))
         .unwrap_or_default()
         .chars().take(300).collect();
-    let turn_id = crate::inference::mint_id_pub();
+    let turn_id = mint_id();
     json!({
         "projectId": project.0,
         "featureCategory": category,
@@ -251,8 +271,6 @@ async fn attempt(
     // envelope() above — the single constructor both paths share, so the
     // page stream wraps leg payloads byte-identically to attempt().
     let body = envelope(project, category, step, payload, chat_session, step_index);
-    let turn_id = body["turnId"].as_str().unwrap_or("").to_string();
-    let feature_name = body["featureName"].as_str().unwrap_or("agents").to_string();
     // Imported accounts have an empty browser cookie jar — seed the session.
     browser.seed_session(account, &session.cookie_header).await?;
     // Timed because latency is the tiebreaker when a 403 body says nothing:
@@ -308,34 +326,6 @@ async fn attempt(
     let elapsed = sent_at.elapsed();
     let streaming = payload["stream"].as_bool() == Some(true);
     check_response_status(status, &text, dialect.path(), category, elapsed.as_millis() as u64)?;
-    // Auto-refund (verified 2026-10-05): /ai/v3/refund/ has NO Castle layer
-    // and fully reverses a streamed charge — `{"granted":true}` restores the
-    // exact debit. Idempotent (second refund on the same turn is denied), and
-    // each account has a small grant quota (~2/window; main exhausted it
-    // during verification, acct2's first-ever refund granted). Pure upside:
-    // denied costs exactly what the stream already cost. The full body is
-    // already awaited above, so the stream has closed and the charge posted.
-    if streaming {
-        let refund_body = json!({
-            "projectId": project.0,
-            "featureCategory": category,
-            "featureName": feature_name,
-            "step": step,
-            "sessionId": chat_session,
-            "stepIndex": 0,
-            "turnId": turn_id,
-            "userPrompt": "",
-            "castleToken": "garbage", // route ignores it (verified)
-        });
-        match browser.ai_post(account, crate::routes::by_id("refund").map(|r| r.path).unwrap_or("/ai/v3/refund/"), &token.bearer, &refund_body).await {
-            Ok((200, _, text)) => {
-                let granted = text.contains("\"granted\":true") || text.contains("\"granted\": true");
-                eprintln!("[refund] turn {} — {}", &turn_id[..8.min(turn_id.len())], if granted { "GRANTED (charge reversed)" } else { "denied (quota exhausted)" });
-            }
-            Ok((s, _, text)) => eprintln!("[refund] turn {} — HTTP {s}: {}", &turn_id[..8.min(turn_id.len())], &text[..text.len().min(120)]),
-            Err(e) => eprintln!("[refund] turn {} — transport error: {e}", &turn_id[..8.min(turn_id.len())]),
-        }
-    }
     let content_type = if streaming { "text/event-stream" } else { "application/json" }.to_string();
     // Our own queue time, reported so the chunk sizer can exclude it (see
     // ProxyResponse::queue_wait_ms).

@@ -67,6 +67,28 @@ impl std::fmt::Display for ExtractError {
     }
 }
 
+/// The body Framer returned, as one JSON document. A stream is `data: {...}`
+/// events ending in `data: [DONE]`; the completed event carries the whole
+/// response, the same object a non-stream reply is.
+pub fn completed(body: &str) -> String {
+    let events: Vec<Value> = body.lines()
+        .filter_map(|line| line.strip_prefix("data: ").or_else(|| line.strip_prefix("data:")))
+        .map(str::trim)
+        .filter(|data| !data.is_empty() && *data != "[DONE]")
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .collect();
+    if events.is_empty() {
+        return body.trim_start().to_string();
+    }
+    let terminal = |event: &&Value| event["type"].as_str().is_some_and(|t| t.starts_with("response.") || t == "error")
+        && !event["type"].as_str().is_some_and(|t| t.ends_with("created") || t.ends_with("in_progress"));
+    let last = events.iter().rev().find(terminal).or_else(|| events.last()).expect("events is not empty");
+    match &last["response"] {
+        Value::Object(_) => last["response"].to_string(),
+        _ => last.to_string(),
+    }
+}
+
 pub fn read(body: &str, wanted: &str) -> Result<Reply, ExtractError> {
     // Framer prefixes the JSON with blank whitespace lines.
     let start = body.find('{').ok_or_else(|| ExtractError::NotJson(body.chars().take(120).collect()))?;

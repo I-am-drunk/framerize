@@ -66,7 +66,7 @@ pub async fn run(
     let project = account
         .current_project
         .clone()
-        .ok_or_else(|| CoreError::Framer("no current project — create one in the workspace".into()))?;
+        .ok_or_else(|| CoreError::Framer("no current project: create one in the workspace".into()))?;
 
     match deps
         .client

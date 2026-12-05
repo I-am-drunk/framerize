@@ -16,26 +16,19 @@ mod auth;
 pub mod classify;
 mod castle;
 mod credits;
-pub mod freechat;
-pub mod inference;
 mod login;
 mod models;
-pub mod nativechain;
 pub mod proxy;
 pub mod provision;
 pub mod routes;
 mod transport;
 mod workspace;
 
-#[cfg(test)]
-mod cooldown_tests;
-
 use async_trait::async_trait;
 use framer_core::ids::{AccountId, TeamId};
 use framer_core::port::{
     BrowserBridge, CastleToken, FramerClient, Session, WorkspaceSpec,
 };
-use framer_core::pipeline::{InferenceRequest, InferenceResult};
 use framer_core::workspace::CreditSnapshot;
 use transport::Transport;
 
@@ -123,18 +116,28 @@ impl HttpFramerClient {
 
 }
 
-fn parse_dialect(d: &str) -> Result<proxy::Dialect, String> {
-    match d {
-        "openai-responses" => Ok(proxy::Dialect::OpenAiResponses),
-        "openrouter-chat" => Ok(proxy::Dialect::OpenRouterChat),
-        "anthropic-messages" => Ok(proxy::Dialect::AnthropicMessages),
-        "openrouter-messages" => Ok(proxy::Dialect::OpenRouterMessages),
-        other => Err(format!("unknown dialect: {other}")),
-    }
-}
-
 #[async_trait]
 impl FramerClient for HttpFramerClient {
+    async fn usage_record_count(
+        &self,
+        session: &Session,
+        account: &AccountId,
+        project: &framer_core::ids::ProjectId,
+        chat_session: &str,
+    ) -> Option<u64> {
+        let bearer = self.custom_bearer(session, account).await.ok()?;
+        let path = format!("/ai/v3/usage/total/?projectId={}&sessionId={}", project.0, chat_session);
+        let value = self
+            .transport
+            .get(&path, transport::Auth::Bearer(&bearer))
+            .await
+            .ok()?
+            .json::<serde_json::Value>()
+            .await
+            .ok()?;
+        value["requestCount"].as_u64()
+    }
+
     async fn request_magic_link(&self, email: &str, castle: &CastleToken) -> Result<(), String> {
         login::request_magic_link(&self.transport, email, castle).await
     }
@@ -149,17 +152,6 @@ impl FramerClient for HttpFramerClient {
 
     async fn me(&self, session: &Session) -> Result<serde_json::Value, String> {
         credits::me(&self.transport, session).await
-    }
-
-    async fn run_inference(
-        &self,
-        session: &Session,
-        browser: &dyn BrowserBridge,
-        account: &AccountId,
-        project: &framer_core::ids::ProjectId,
-        req: &InferenceRequest,
-    ) -> Result<InferenceResult, String> {
-        inference::run(&self.transport, &self.ai_token, session, browser, account, project, req).await
     }
 
     async fn usage(&self, session: &Session, team: &TeamId) -> Result<CreditSnapshot, String> {
@@ -182,20 +174,6 @@ impl FramerClient for HttpFramerClient {
 
     async fn custom_bearer_fresh(&self, session: &Session, account: &AccountId) -> Result<String, String> {
         self.custom_bearer_fresh(session, account).await
-    }
-
-    async fn proxy(
-        &self,
-        session: &Session,
-        browser: &dyn BrowserBridge,
-        account: &AccountId,
-        project: &framer_core::ids::ProjectId,
-        dialect: &str,
-        payload: serde_json::Value,
-        chat_session: &str,
-    ) -> Result<framer_core::port::ProxyResponse, String> {
-        self.proxy_raw(session, browser, account, project, parse_dialect(dialect)?, payload, chat_session)
-            .await
     }
 
     async fn claim_workspace_grant(&self, session: &Session) -> Result<bool, String> {
@@ -259,59 +237,7 @@ impl FramerClient for HttpFramerClient {
         workspace::create(&self.transport, session, spec).await
     }
 
-    async fn freechat_long(
-        &self,
-        session: &Session,
-        browser: &dyn BrowserBridge,
-        account: &AccountId,
-        project: &framer_core::ids::ProjectId,
-        anthro_payload: serde_json::Value,
-        cfg: &framer_core::port::ChainConfig,
-        chat_session: &str,
-        events: Option<&(dyn Fn(framer_core::convert::ChainEvent) + Send + Sync)>,
-    ) -> Result<framer_core::convert::AssembledResponse, String> {
-        freechat::complete_long(
-            &self.transport,
-            &self.ai_token,
-            session,
-            browser,
-            account,
-            project,
-            anthro_payload,
-            cfg,
-            chat_session,
-            events,
-        )
-        .await
-    }
-
-    async fn native_long(
-        &self,
-        session: &Session,
-        browser: &dyn BrowserBridge,
-        account: &AccountId,
-        project: &framer_core::ids::ProjectId,
-        responses_payload: serde_json::Value,
-        cfg: &framer_core::port::ChainConfig,
-        chat_session: &str,
-        events: Option<&(dyn Fn(framer_core::convert::ChainEvent) + Send + Sync)>,
-    ) -> Result<framer_core::convert::AssembledResponses, String> {
-        nativechain::complete_long(
-            &self.transport,
-            &self.ai_token,
-            session,
-            browser,
-            account,
-            project,
-            responses_payload,
-            cfg,
-            chat_session,
-            events,
-        )
-        .await
-    }
 }
-
 
 /// Walk a dashboard payload and collect project ids.
 ///

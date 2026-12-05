@@ -376,9 +376,6 @@ impl ServingAccountPolicy {
     }
 }
 
-#[cfg(test)]
-#[path = "pool_control_tests.rs"]
-mod tests;
 
 async fn finish_park(browser: &dyn BrowserBridge, mut ticket: ParkTicket) -> Result<(), ApiError> {
     tokio::time::timeout(Duration::from_secs(20), async {

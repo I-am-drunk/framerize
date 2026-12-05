@@ -27,6 +27,8 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 
 type PendingReplies =
     Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+/// Where the pieces of a streaming reply go, by request id.
+type StreamSinks = Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<String>>>>;
 
 struct PendingCall {
     id: u64,
@@ -158,11 +160,53 @@ struct Sidecar {
     child: Child,
     stdin: Arc<Mutex<tokio::process::ChildStdin>>,
     pending: PendingReplies,
+    streams: StreamSinks,
     cancel: mpsc::Sender<u64>,
     next_id: AtomicU64,
 }
 
 impl SidecarBridge {
+    /// Some paths and models are refused by rule, whatever asks for them.
+    fn spend_gate(path: &str, body: &Value) -> Result<(), String> {
+        let m = body
+            .get("request")
+            .and_then(|r| r.get("model"))
+            .and_then(|v| v.as_str())
+            .or_else(|| body.get("model").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        if let Some(reason) = framer_core::rotation::spend_gate_check(path, m) {
+            eprintln!("[spend-gate] SIDECAR DENIED path={path} model={m} -- {reason}");
+            return Err(reason);
+        }
+        Ok(())
+    }
+
+    /// One finished send, as the gateway reports every send.
+    async fn ai_post_result(&self, account: &AccountId, v: Value) -> Result<(u16, Option<String>, String), String> {
+        let ai_result::OwnedAiPostResult { status, usage, text, queue_wait_ms } =
+            ai_result::take_ai_post_result(v);
+        self.queue_wait
+            .lock()
+            .await
+            .insert(*account, queue_wait_ms);
+        if status == 0 {
+            // velocity-paused must reach proxy.rs's 429-backoff mapping (chains
+            // wait-and-retry) — flattening it to castle-v3-unavailable made
+            // chains DIE during full-device-cooldown saturation (2026-10-06).
+            if text.contains("velocity-paused") {
+                return Ok((0, usage, text));
+            }
+            return Err("castle-v3-unavailable".into());
+        }
+        if status == -1 {
+            return Err(format!("in-page fetch failed: {text}"));
+        }
+        if status == -2 {
+            return Err("retryable superseded: a newer request took over this page".into());
+        }
+        Ok((status as u16, usage, text))
+    }
+
     pub fn new(state_root: impl Into<PathBuf>) -> Self {
         Self {
             state_root: state_root.into(),
@@ -253,6 +297,7 @@ impl SidecarBridge {
         let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("sidecar stdin")?));
         let stdout = child.stdout.take().ok_or("sidecar stdout")?;
         let pending: PendingReplies = Arc::new(StdMutex::new(HashMap::new()));
+        let streams: StreamSinks = Arc::new(StdMutex::new(HashMap::new()));
         let (cancel, mut cancellations) = mpsc::channel::<u64>(512);
         {
             let stdin = stdin.clone();
@@ -275,20 +320,28 @@ impl SidecarBridge {
         // Reader task: route response lines to their oneshot by id.
         {
             let pending = pending.clone();
+            let streams = streams.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                     let Some(id) = v["id"].as_u64() else { continue };
+                    // A piece of a streaming reply: no reader, nothing to deliver.
+                    if let Some(text) = v["stream"].as_str().filter(|_| v.get("ok").is_none()) {
+                        let _ = streams.lock().unwrap().get(&id).is_some_and(|tx| tx.send(text.to_owned()).is_ok());
+                        continue;
+                    }
                     let tx = pending.lock().unwrap().remove(&id);
                     if let Some(tx) = tx {
+                        streams.lock().unwrap().remove(&id);
                         let _ = tx.send(take_reply_result(v));
                     }
                 }
                 fail_pending(&pending, "host-lifecycle-unconfirmed: sidecar output closed");
+                streams.lock().unwrap().clear();
             });
         }
-        *guard = Some(Sidecar { child, stdin, pending, cancel, next_id: AtomicU64::new(0) });
+        *guard = Some(Sidecar { child, stdin, pending, streams, cancel, next_id: AtomicU64::new(0) });
         Ok(())
     }
 
@@ -308,7 +361,7 @@ impl SidecarBridge {
     async fn call_with_policy(
         &self,
         cmd: &str,
-        mut fields: Value,
+        fields: Value,
         timeout: std::time::Duration,
         start_missing: bool,
     ) -> Result<Value, String> {
@@ -316,32 +369,8 @@ impl SidecarBridge {
         // Apply one deadline to setup, queueing, writing and the reply.
         // A started write retains ownership when this caller times out.
         let request = async {
-            if start_missing {
-                self.sidecar().await?;
-            }
-            let mut guard = self.inner.lock().await;
-            let s = guard.as_mut().ok_or("sidecar unavailable")?;
-            if !start_missing && !matches!(s.child.try_wait(), Ok(None)) {
-                return Err("host-lifecycle-unconfirmed: sidecar exited; browser cleanup is unconfirmed".into());
-            }
-            let id = s.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-            fields["id"] = json!(id);
-            fields["cmd"] = json!(cmd);
-            let (tx, rx) = oneshot::channel();
-            s.pending.lock().unwrap().insert(id, tx);
-            let _pending_call = PendingCall {
-                id,
-                pending: s.pending.clone(),
-                cancel: s.cancel.clone(),
-            };
-            let stdin = s.stdin.clone();
-            // A full command pipe must not hold the process lifecycle lock.
-            // The cloned pipe belongs to this generation, and its own mutex
-            // still keeps complete command frames in order.
-            drop(guard);
-            write_owned_command(stdin, fields)
-                .await
-                .map_err(|e| format!("sidecar write: {e}"))?;
+            let (rx, call) = self.start(cmd, fields, start_missing, None).await?;
+            let _call = call;
             rx.await.map_err(|_| "sidecar dropped the request".to_owned())?
         };
         match tokio::time::timeout(timeout, request).await {
@@ -350,16 +379,83 @@ impl SidecarBridge {
         }
     }
 
+    /// Register one command and write it. The caller owns the returned
+    /// `PendingCall` until it has the reply, or gives up: dropping it cancels
+    /// the command.
+    async fn start(
+        &self,
+        cmd: &str,
+        mut fields: Value,
+        start_missing: bool,
+        stream: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<(oneshot::Receiver<Result<Value, String>>, PendingCall), String> {
+        if start_missing {
+            self.sidecar().await?;
+        }
+        let mut guard = self.inner.lock().await;
+        let s = guard.as_mut().ok_or("sidecar unavailable")?;
+        if !start_missing && !matches!(s.child.try_wait(), Ok(None)) {
+            return Err("host-lifecycle-unconfirmed: sidecar exited; browser cleanup is unconfirmed".into());
+        }
+        let id = s.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        fields["id"] = json!(id);
+        fields["cmd"] = json!(cmd);
+        let (tx, rx) = oneshot::channel();
+        s.pending.lock().unwrap().insert(id, tx);
+        if let Some(stream) = stream {
+            s.streams.lock().unwrap().insert(id, stream);
+        }
+        let call = PendingCall {
+            id,
+            pending: s.pending.clone(),
+            cancel: s.cancel.clone(),
+        };
+        let stdin = s.stdin.clone();
+        // A full command pipe must not hold the process lifecycle lock.
+        // The cloned pipe belongs to this generation, and its own mutex
+        // still keeps complete command frames in order.
+        drop(guard);
+        write_owned_command(stdin, fields)
+            .await
+            .map_err(|e| format!("sidecar write: {e}"))?;
+        Ok((rx, call))
+    }
+
+    /// One command whose reply text arrives piece by piece: the pieces on the
+    /// channel, the complete result through the future.
+    async fn call_stream(
+        &self,
+        cmd: &str,
+        fields: Value,
+    ) -> Result<(mpsc::UnboundedReceiver<String>, std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>>), String> {
+        let (tx, chunks) = mpsc::unbounded_channel();
+        let (rx, call) = tokio::time::timeout(REQ_TIMEOUT, self.start(cmd, fields, true, Some(tx)))
+            .await
+            .map_err(|_| format!("sidecar timeout before the command was sent (cmd {cmd})"))??;
+        Ok((chunks, Box::pin(async move {
+            let _call = call;
+            tokio::time::timeout(REQ_TIMEOUT, rx)
+                .await
+                .map_err(|_| "sidecar command timed out".to_string())?
+                .map_err(|_| "sidecar dropped the request".to_owned())?
+        })))
+    }
+
+    /// The command with the account's route fields added.
+    async fn account_fields(&self, account: &AccountId, cmd: &str, mut fields: Value) -> Result<Value, String> {
+        let route = self.route_for_command(account).await?;
+        fields["account"] = json!(account.0.to_string());
+        fields["proxy_revision"] = json!(route.revision);
+        if matches!(cmd, "begin" | "complete" | "mint" | "ai_post" | "ai_stream" | "set_cookie" | "eval" | "ai_fetch") {
+            // Null explicitly selects the host's global/default egress.
+            fields["proxy"] = json!(route.proxy);
+        }
+        Ok(fields)
+    }
+
     async fn call_account(&self, account: &AccountId, cmd: &str, extra: Value) -> Result<Value, String> {
         tokio::time::timeout(REQ_TIMEOUT, async {
-            let route = self.route_for_command(account).await?;
-            let mut fields = extra;
-            fields["account"] = json!(account.0.to_string());
-            fields["proxy_revision"] = json!(route.revision);
-            if matches!(cmd, "begin" | "complete" | "mint" | "ai_post" | "set_cookie" | "eval") {
-                // Null explicitly selects the host's global/default egress.
-                fields["proxy"] = json!(route.proxy);
-            }
+            let fields = self.account_fields(account, cmd, extra).await?;
             self.call(cmd, fields).await
         }).await.map_err(|_| format!("sidecar account command timed out (cmd {cmd})"))?
     }
@@ -434,18 +530,7 @@ impl BrowserBridge for SidecarBridge {
         bearer: &str,
         body: &Value,
     ) -> Result<(u16, Option<String>, String), String> {
-        {
-            let m = body
-                .get("request")
-                .and_then(|r| r.get("model"))
-                .and_then(|v| v.as_str())
-                .or_else(|| body.get("model").and_then(|v| v.as_str()))
-                .unwrap_or("");
-            if let Some(reason) = framer_core::rotation::spend_gate_check(path, m) {
-                eprintln!("[spend-gate] SIDECAR DENIED path={path} model={m} -- {reason}");
-                return Err(reason);
-            }
-        }
+        Self::spend_gate(path, body)?;
         let v = self
             .call_account(
                 account,
@@ -453,28 +538,40 @@ impl BrowserBridge for SidecarBridge {
                 json!({ "path": path, "bearer": bearer, "body": body }),
             )
             .await?;
-        let ai_result::OwnedAiPostResult { status, usage, text, queue_wait_ms } =
-            ai_result::take_ai_post_result(v);
-        self.queue_wait
-            .lock()
-            .await
-            .insert(*account, queue_wait_ms);
-        if status == 0 {
-            // velocity-paused must reach proxy.rs's 429-backoff mapping (chains
-            // wait-and-retry) — flattening it to castle-v3-unavailable made
-            // chains DIE during full-device-cooldown saturation (2026-10-06).
-            if text.contains("velocity-paused") {
-                return Ok((0, usage, text));
-            }
-            return Err("castle-v3-unavailable".into());
+        self.ai_post_result(account, v).await
+    }
+
+    async fn ai_stream<'a>(
+        &'a self,
+        account: AccountId,
+        path: String,
+        bearer: String,
+        body: Value,
+    ) -> Result<framer_core::port::ReplyStream<'a>, String> {
+        Self::spend_gate(&path, &body)?;
+        let fields = self
+            .account_fields(
+                &account,
+                "ai_stream",
+                json!({ "path": path, "bearer": bearer, "body": body }),
+            )
+            .await?;
+        let (chunks, reply) = self.call_stream("ai_stream", fields).await?;
+        Ok(framer_core::port::ReplyStream {
+            chunks,
+            reply: Box::pin(async move {
+                let v = reply.await?;
+                self.ai_post_result(&account, v).await
+            }),
+        })
+    }
+
+    async fn ai_fetch(&self, account: &AccountId, req: &Value) -> Result<Value, String> {
+        let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        if path.contains("refund") {
+            return Err("refund path refused by rule".into());
         }
-        if status == -1 {
-            return Err(format!("in-page fetch failed: {text}"));
-        }
-        if status == -2 {
-            return Err("retryable superseded: a newer request took over this page".into());
-        }
-        Ok((status as u16, usage, text))
+        self.call_account(account, "ai_fetch", req.clone()).await
     }
 
     async fn last_queue_wait_ms(&self, account: &AccountId) -> u64 {

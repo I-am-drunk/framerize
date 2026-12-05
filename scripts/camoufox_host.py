@@ -177,6 +177,32 @@ AI_START_JS = """(async ([path, body, token, bearer, jobId, dev]) => {
   return jobId;
 })""" % API
 
+FETCH_START_JS = """(async ([path, method, headers, bodyText, jobId]) => {
+  // Debug surface: one arbitrary request, fire-and-poll like AI_START_JS.
+  window.__aiJobs = window.__aiJobs || {};
+  const job = { done: false, value: null, controller: new AbortController() };
+  window.__aiJobs[jobId] = job;
+  job.timer = setTimeout(() => {
+    if (window.__aiJobs[jobId] !== job) return;
+    job.controller.abort();
+    delete window.__aiJobs[jobId];
+  }, 900000);
+  (async () => {
+    try {
+      const r = await fetch(path.indexOf("http") === 0 ? path : "%s" + path, {
+        method: method, credentials: "include", headers: headers,
+        body: bodyText === null ? undefined : bodyText, signal: job.controller.signal,
+      });
+      const h = {};
+      r.headers.forEach((v, k) => { h[k] = v; });
+      return { status: r.status, headers: h, body: await r.text() };
+    } catch (e) { return { status: -1, headers: {}, body: String(e) }; }
+  })().then(v => {
+    if (window.__aiJobs[jobId] === job) { job.done = true; job.value = v; }
+  });
+  return jobId;
+})""" % API
+
 AI_POLL_JS = """((jobId) => {
   const j = (window.__aiJobs || {})[jobId];
   if (!j || !j.done) return null;
@@ -193,6 +219,67 @@ AI_CANCEL_JS = """((jobId) => {
   clearTimeout(job.timer);
   job.controller.abort();
   return true;
+})"""
+
+
+AI_STREAM_START_JS = """(async ([path, body, token, bearer, jobId, dev]) => {
+  if (dev) {
+    try { localStorage.setItem('__cuid', dev); } catch(e) {}
+    try { document.cookie = '__cuid=' + dev + '; domain=.framer.com; path=/; secure; samesite=None'; } catch(e) {}
+  }
+  window.__aiJobs = window.__aiJobs || {};
+  const headers = { "content-type": "application/json; charset=utf-8", "x-requested-by": "Framer" };
+  if (bearer) headers["authorization"] = "Bearer " + bearer;
+  body.castleToken = token;
+  const job = { done: false, value: null, controller: new AbortController(),
+                text: "", sent: 0, status: null, usage: null };
+  window.__aiJobs[jobId] = job;
+  job.timer = setTimeout(() => {
+    if (window.__aiJobs[jobId] !== job) return;
+    job.controller.abort();
+    delete window.__aiJobs[jobId];
+  }, 900000);
+  (async () => {
+    try {
+      const r = await fetch("%s" + path, {
+        method: "POST", credentials: "include", headers, body: JSON.stringify(body),
+        signal: job.controller.signal,
+      });
+      job.status = r.status;
+      job.usage = r.headers.get("x-framer-ai-usage");
+      // Read as it arrives so the host can forward each piece.
+      const reader = r.body.getReader();
+      const decoder = new TextDecoder();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        job.text += decoder.decode(value, { stream: true });
+      }
+      job.text += decoder.decode();
+      return { status: r.status, usage: job.usage, body: job.text };
+    } catch (e) { return { status: -1, usage: null, body: String(e) }; }
+  })().then(v => {
+    if (window.__aiJobs[jobId] === job) {
+      job.done = true;
+      job.value = v;
+    }
+  });
+  return jobId;
+})""" % API
+
+# The text not handed over yet, and the final value once the fetch ended.
+AI_STREAM_POLL_JS = """((jobId) => {
+  const j = (window.__aiJobs || {})[jobId];
+  if (!j) return { gone: true };
+  const text = j.text.slice(j.sent);
+  j.sent = j.text.length;
+  const out = { text: text, done: j.done, value: null };
+  if (j.done) {
+    clearTimeout(j.timer);
+    delete window.__aiJobs[jobId];
+    out.value = j.value;
+  }
+  return out;
 })"""
 
 
@@ -2053,11 +2140,11 @@ class Host:
     def _ctx(self, account):
         return self.accounts[account].ctx
 
-    async def _run_job(self, page, path, body, token, bearer, job, dev, timeout):
+    async def _run_job(self, page, path, body, token, bearer, job, dev, timeout, js=None, args=None):
         deadline = time.monotonic() + timeout
         try:
             await asyncio.wait_for(
-                page.evaluate(AI_START_JS, [path, body, token, bearer, job, dev]),
+                page.evaluate(js or AI_START_JS, args or [path, body, token, bearer, job, dev]),
                 min(30, timeout),
             )
             while True:
@@ -2079,6 +2166,38 @@ class Host:
             except (Exception, asyncio.CancelledError):
                 pass
 
+    async def _run_stream_job(self, page, path, body, token, bearer, job, dev, timeout, emit):
+        """Like _run_job, but every piece of the reply is handed to `emit` as it
+        arrives. The return value is the same complete result."""
+        deadline = time.monotonic() + timeout
+        try:
+            await asyncio.wait_for(
+                page.evaluate(AI_STREAM_START_JS, [path, body, token, bearer, job, dev]),
+                min(30, timeout),
+            )
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {"status": -1, "usage": None, "body": f"sidecar poll timeout ({timeout:g}s)"}
+                try:
+                    state = await asyncio.wait_for(page.evaluate(AI_STREAM_POLL_JS, job), min(8, remaining))
+                except asyncio.TimeoutError:
+                    state = None
+                if state is not None:
+                    if state.get("gone"):
+                        return {"status": -1, "usage": None, "body": "the page left before the reply ended"}
+                    if state.get("text"):
+                        await emit(state["text"])
+                    if state.get("done"):
+                        return state.get("value") or {"status": -1, "usage": None, "body": "empty reply"}
+                await asyncio.sleep(0.2)
+        finally:
+            # Covers success, timeout, cancellation and a broken poll call.
+            try:
+                await asyncio.wait_for(page.evaluate(AI_CANCEL_JS, job), 2)
+            except (Exception, asyncio.CancelledError):
+                pass
+
     async def handle(self, req):
         if req.get("cmd") == "register_proxy":
             return self._register_proxy(req)
@@ -2094,7 +2213,7 @@ class Host:
             if req["cmd"] == "rotate":
                 shutil.rmtree(os.path.join(ROOT, account), ignore_errors=True)
             return True
-        if req.get("cmd") not in ("begin", "complete", "mint", "ai_post", "set_cookie", "eval"):
+        if req.get("cmd") not in ("begin", "complete", "mint", "ai_post", "ai_stream", "set_cookie", "eval", "ai_fetch"):
             raise RuntimeError("unknown cmd %s" % req.get("cmd"))
         self._adopt_proxy_route(req)
         async with self._use_account(req.get("account", ""), req.get("proxy")):
@@ -2144,7 +2263,7 @@ class Host:
             if not tok:
                 raise RuntimeError("castle-unavailable")
             return tok
-        if cmd == "ai_post":
+        if cmd in ("ai_post", "ai_stream"):
             acc = await self._account(account)
             page = acc.page  # ambient page (fallback only)
             queue_wait = 0.0
@@ -2223,10 +2342,19 @@ class Host:
                             est_s = max(60.0, float(tok_n) / 10.0 * 3.0)
                         except Exception:
                             pass
-                        r = await self._run_job(
-                            fire_page, req["path"], req["body"], tok,
-                            req.get("bearer"), job, used_dev, min(180.0, est_s),
-                        )
+                        if cmd == "ai_stream":
+                            # A stream keeps the connection alive by itself, so its
+                            # deadline is the in-page one (900 s), not the 180 s
+                            # that a silent non-stream reply needs.
+                            r = await self._run_stream_job(
+                                fire_page, req["path"], req["body"], tok,
+                                req.get("bearer"), job, used_dev, min(900.0, est_s), req["_emit"],
+                            )
+                        else:
+                            r = await self._run_job(
+                                fire_page, req["path"], req["body"], tok,
+                                req.get("bearer"), job, used_dev, min(180.0, est_s),
+                            )
                         r["_fetch_ms"] = int((time.monotonic() - fetch_t0) * 1000)
                     finally:
                         # release only after the response fully arrived — the
@@ -2356,6 +2484,54 @@ class Host:
                         except Exception:
                             pass
             return True
+        if cmd == "ai_fetch":
+            # Debug surface: arbitrary method/path/headers/raw body from the
+            # account's device page. Optional castle token (minted under the
+            # per-account gate, like ai_post). One request per account page at a time.
+            acc = await self._account(account)
+            if req.get("projectId"):
+                self._set_editor(acc, account, req["projectId"])
+            dev = self._pick_device_sticky(acc) or self._pick_device(acc, account)
+            fire_page = acc.page
+            if dev is not None and acc.browser is not None:
+                try:
+                    fire_page = (await self._dev_page(acc, account, dev)).page
+                except Exception:
+                    fire_page = acc.page
+            if fire_page is acc.page:
+                await self._ensure_editor(acc, fire_page, account)
+            headers = dict(req.get("headers") or {})
+            if req.get("bearer"):
+                headers["authorization"] = "Bearer " + req["bearer"]
+            headers.setdefault("x-requested-by", "Framer")
+            body_text = req.get("body")
+            if body_text is not None and not isinstance(body_text, str):
+                body_text = json.dumps(body_text)
+            tid = None
+            job_id = "job-" + uuid.uuid4().hex
+            try:
+                if req.get("castle"):
+                    tid, tok, _ = await self._token_acquire(acc, fire_page, account, dev)
+                    if not tok:
+                        return {"status": 0, "headers": {}, "text": "castle-unavailable"}
+                    self._note_request(acc, dev)
+                    try:
+                        obj = json.loads(body_text or "{}")
+                        obj["castleToken"] = tok
+                        body_text = json.dumps(obj)
+                    except Exception:
+                        pass
+                r = await self._run_job(
+                    fire_page, req["path"], None, None, None,
+                    job_id, dev, float(req.get("timeout") or 180),
+                    js=FETCH_START_JS,
+                    args=[req["path"], req.get("method") or "GET", headers, body_text, job_id],
+                )
+                return {"status": r.get("status"), "headers": r.get("headers") or {}, "text": r.get("body")}
+            finally:
+                if tid is not None:
+                    self._token_release(acc, tid)
+
         if cmd == "eval":
             # EVAL-AFFINITY FIX (2026-11-08): the custom-route page stream
             # keeps its pump state on window.__customPS of ONE page (open
@@ -2390,6 +2566,9 @@ class Host:
         """Run one command and write its reply. Replies are id-matched, so they
         may be emitted out of order — the Rust side routes by id."""
         request_id = req.get("id")
+        if req.get("cmd") == "ai_stream":
+            # Pieces of the reply go out ahead of its final reply frame.
+            req["_emit"] = lambda text: writer.send({"id": request_id, "stream": text})
         try:
             result = await self.handle(req)
             out = {"id": request_id, "ok": True, "result": result}

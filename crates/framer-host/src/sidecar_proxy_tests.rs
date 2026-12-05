@@ -108,7 +108,7 @@ async fn echo_bridge_mode(close_error: Option<&'static str>, mode: &'static str)
     let (cancel, _rx) = mpsc::channel(1);
     let bridge = SidecarBridge::new("unused-proxy-fixture");
     *bridge.inner.lock().await = Some(Sidecar {
-        child, stdin, pending, cancel, next_id: AtomicU64::new(0),
+        child, stdin, pending,  streams: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())), cancel, next_id: AtomicU64::new(0),
     });
     (bridge, frames, reader)
 }

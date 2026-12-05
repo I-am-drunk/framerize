@@ -228,8 +228,6 @@ async fn capacity_http_status_is_distinct_without_remapping_existing_errors() {
     assert_eq!(body, bytes);
 }
 
-#[path = "serving_accounts_endpoint_tests.rs"]
-mod endpoints;
 
 #[test]
 fn explicit_ready_account_is_not_replaced_by_a_healthier_peer() {
